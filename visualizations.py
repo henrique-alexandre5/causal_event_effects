@@ -795,6 +795,27 @@ def _truncate_impact_series(
 
     impacts = post_df[impact_col].values
     end_date = None
+    if consecutive_days < 1:
+        consecutive_days = 1
+
+    def find_run(condition: Sequence[bool]) -> Optional[int]:
+        count = 0
+        for idx, ok in enumerate(condition):
+            count = count + 1 if ok else 0
+            if count >= consecutive_days:
+                return idx - consecutive_days + 1
+        return None
+
+    if method in {"ci_only", "ci"}:
+        if ci_low_col and ci_high_col and ci_low_col in post_df.columns:
+            low = post_df[ci_low_col].values
+            high = post_df[ci_high_col].values
+            zero_cond = [(l <= 0) and (h >= 0) for l, h in zip(low, high)]
+            zero_idx = find_run(zero_cond)
+            if zero_idx is not None:
+                end_idx = max(zero_idx - 1, 0)
+                end_date = post_df.iloc[end_idx][date_col]
+
     if method in {"sign_change", "sign_or_zero", "sign_or_ci"}:
         first_idx = None
         for i, val in enumerate(impacts):
@@ -803,16 +824,6 @@ def _truncate_impact_series(
                 break
         if first_idx is not None:
             initial_sign = np.sign(impacts[first_idx])
-            if consecutive_days < 1:
-                consecutive_days = 1
-
-            def find_run(condition):
-                count = 0
-                for idx, ok in enumerate(condition):
-                    count = count + 1 if ok else 0
-                    if count >= consecutive_days:
-                        return idx - consecutive_days + 1
-                return None
 
             sign_change = [
                 (np.sign(val) != initial_sign) and (abs(val) > threshold) for val in impacts
@@ -839,8 +850,6 @@ def _truncate_impact_series(
                 end_date = post_df.iloc[end_idx][date_col]
 
     if method == "threshold" and end_date is None:
-        if consecutive_days < 1:
-            return df_sorted
         values = post_df[impact_col].abs().values
         for i in range(len(values) - consecutive_days + 1):
             window = values[i : i + consecutive_days]
@@ -905,7 +914,8 @@ def plot_executive_summary(
     truncate_per_event : bool
         Whether to truncate per-event plots (multi-event only)
     truncate_method : str
-        Truncation method: "sign_or_ci", "sign_or_zero", "sign_change" or "threshold"
+        Truncation method: "sign_or_ci", "sign_or_zero", "sign_change",
+        "ci_only"/"ci" or "threshold"
     truncate_threshold : float
         Threshold for truncation when method="threshold"
     truncate_consecutive_days : int
@@ -1269,6 +1279,143 @@ def plot_multi_event_comparison(
     ax.set_xlabel("Impacto Acumulado", fontsize=10)
     ax.grid(True, alpha=0.3, axis="x")
     
+    if created_ax:
+        plt.tight_layout()
+    return ax
+
+
+def plot_shape_tradeoffs(
+    shape_table: pd.DataFrame,
+    x_metric: str = "bic",
+    y_metric: str = "rmse_post",
+    annotate_top: int = 5,
+    title: str = "Trade-off entre Shapes",
+    figsize: Tuple[int, int] = (10, 5),
+    ax: Optional[plt.Axes] = None,
+) -> plt.Axes:
+    """Plot trade-offs across candidate single-event shapes."""
+    _apply_style()
+
+    if x_metric not in shape_table.columns or y_metric not in shape_table.columns:
+        raise ValueError(f"shape_table must include '{x_metric}' and '{y_metric}'")
+    if "shape" not in shape_table.columns:
+        raise ValueError("shape_table must include 'shape' column")
+
+    created_ax = ax is None
+    if created_ax:
+        fig, ax = plt.subplots(figsize=figsize)
+
+    df_plot = shape_table.copy()
+    colors = {
+        "abrupt_decay": COLORS["impact_negative"],
+        "temporary_change": COLORS["impact_positive"],
+        "level_slope": COLORS["observed"],
+    }
+
+    for shape, group in df_plot.groupby("shape"):
+        ax.scatter(
+            group[x_metric],
+            group[y_metric],
+            s=60,
+            alpha=0.85,
+            label=shape,
+            color=colors.get(shape, COLORS["text"]),
+            edgecolor="white",
+            linewidth=0.8,
+        )
+
+    if "rank" in df_plot.columns:
+        top_df = df_plot.nsmallest(max(1, int(annotate_top)), "rank")
+    else:
+        top_df = df_plot.nsmallest(max(1, int(annotate_top)), [x_metric, y_metric])
+
+    for _, row in top_df.iterrows():
+        label = str(row["shape"])
+        if row.get("shape") == "abrupt_decay" and np.isfinite(row.get("decay_halflife_days", np.nan)):
+            label += f" ({int(row['decay_halflife_days'])}d)"
+        if row.get("shape") == "temporary_change" and np.isfinite(row.get("temporary_window_days", np.nan)):
+            label += f" ({int(row['temporary_window_days'])}d)"
+        ax.annotate(
+            label,
+            xy=(row[x_metric], row[y_metric]),
+            xytext=(6, 6),
+            textcoords="offset points",
+            fontsize=8,
+            bbox=dict(boxstyle="round,pad=0.2", facecolor="white", alpha=0.7),
+        )
+
+    ax.set_title(title, fontsize=12, fontweight="bold", pad=10)
+    ax.set_xlabel(x_metric.upper(), fontsize=10)
+    ax.set_ylabel(y_metric.replace("_", " ").title(), fontsize=10)
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc="best", framealpha=0.9)
+
+    if created_ax:
+        plt.tight_layout()
+    return ax
+
+
+def plot_effect_shape(
+    df: pd.DataFrame,
+    event_date: str,
+    date_col: str = "date",
+    model_impact_col: str = "impact_model",
+    observed_impact_col: str = "impact",
+    pre_periods: int = 14,
+    post_periods: int = 90,
+    title: str = "Shape do Efeito (Modelo vs Observado)",
+    figsize: Tuple[int, int] = (10, 5),
+    ax: Optional[plt.Axes] = None,
+) -> plt.Axes:
+    """Plot estimated effect shape in event time."""
+    _apply_style()
+
+    created_ax = ax is None
+    if created_ax:
+        fig, ax = plt.subplots(figsize=figsize)
+
+    event_ts = pd.Timestamp(event_date)
+    df_plot = df.copy()
+    df_plot["event_time"] = (pd.to_datetime(df_plot[date_col]) - event_ts).dt.days
+    df_plot = df_plot[
+        (df_plot["event_time"] >= -int(pre_periods))
+        & (df_plot["event_time"] <= int(post_periods))
+    ]
+
+    if model_impact_col not in df_plot.columns:
+        if observed_impact_col in df_plot.columns:
+            model_impact_col = observed_impact_col
+        else:
+            raise ValueError(
+                f"DataFrame must include '{model_impact_col}' or '{observed_impact_col}'."
+            )
+
+    ax.plot(
+        df_plot["event_time"],
+        df_plot[model_impact_col],
+        color=COLORS["counterfactual"],
+        linewidth=2.5,
+        label="Shape estimado (modelo)",
+    )
+
+    if observed_impact_col in df_plot.columns and observed_impact_col != model_impact_col:
+        ax.plot(
+            df_plot["event_time"],
+            df_plot[observed_impact_col],
+            color=COLORS["observed"],
+            linewidth=1.4,
+            alpha=0.45,
+            label="Impacto observado",
+        )
+
+    ax.axvline(0, color=COLORS["event_line"], linestyle="--", linewidth=1.4)
+    ax.axhline(0, color=COLORS["text"], linewidth=1)
+    ax.set_title(title, fontsize=12, fontweight="bold", pad=10)
+    ax.set_xlabel("Dias desde o evento", fontsize=10)
+    ax.set_ylabel("Impacto", fontsize=10)
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc="best", framealpha=0.9)
+
     if created_ax:
         plt.tight_layout()
     return ax

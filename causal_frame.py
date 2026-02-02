@@ -32,6 +32,19 @@ class ItsResult:
     trend_effect: float
     trend_ci_low: float
     trend_ci_high: float
+    effect_shape: str = "level_slope"
+    event_day_effect: float = np.nan
+    event_day_ci_low: float = np.nan
+    event_day_ci_high: float = np.nan
+    long_run_effect: float = np.nan
+    long_run_ci_low: float = np.nan
+    long_run_ci_high: float = np.nan
+    decay_effect: float = np.nan
+    decay_ci_low: float = np.nan
+    decay_ci_high: float = np.nan
+    decay_halflife_days: Optional[float] = None
+    temporary_window_days: Optional[int] = None
+    event_terms: Tuple[str, ...] = ()
 
 
 def generate_synthetic_data_single(
@@ -117,14 +130,90 @@ def _add_its_terms(
     date_col: str,
     event_date: str,
 ) -> pd.DataFrame:
+    df_out, _, _ = _add_its_terms_shaped(df, date_col, event_date)
+    return df_out
+
+
+def _normalize_effect_shape(effect_shape: str) -> str:
+    normalized = str(effect_shape).strip().lower().replace("-", "_")
+    aliases = {
+        "default": "level_slope",
+        "level_trend": "level_slope",
+        "abrupt_decay_to_new_level": "abrupt_decay",
+        "abrupt_decay_new_level": "abrupt_decay",
+        "decay_to_new_level": "abrupt_decay",
+        "temporary": "temporary_change",
+        "temporary_pulse": "temporary_change",
+        "pulse": "temporary_change",
+    }
+    return aliases.get(normalized, normalized)
+
+
+def _linear_combo_ci(
+    model: Any,
+    term_weights: Dict[str, float],
+    alpha: float = 0.05,
+) -> Tuple[float, float, float]:
+    if not term_weights:
+        return np.nan, np.nan, np.nan
+    if any(term not in model.params.index for term in term_weights):
+        return np.nan, np.nan, np.nan
+
+    terms = list(term_weights.keys())
+    weights = np.array([float(term_weights[t]) for t in terms], dtype=float)
+    params = model.params.loc[terms].values.astype(float)
+    effect = float(weights @ params)
+
+    cov = model.cov_params().loc[terms, terms].values.astype(float)
+    variance = float(weights @ cov @ weights)
+    if variance < 0:
+        variance = 0.0
+    se = float(np.sqrt(variance))
+    z_value = NormalDist().inv_cdf(1 - alpha / 2)
+    return effect, effect - z_value * se, effect + z_value * se
+
+
+def _add_its_terms_shaped(
+    df: pd.DataFrame,
+    date_col: str,
+    event_date: str,
+    effect_shape: str = "level_slope",
+    decay_halflife_days: float = 21.0,
+    temporary_window_days: int = 14,
+) -> Tuple[pd.DataFrame, List[str], str]:
     df_out = df.copy()
     if "t" not in df_out.columns:
         df_out["t"] = (df_out[date_col] - df_out[date_col].min()).dt.days
 
     event_ts = pd.Timestamp(event_date)
-    df_out["post"] = (df_out[date_col] >= event_ts).astype(int)
-    df_out["t_post"] = df_out["t"] * df_out["post"]
-    return df_out
+    post = (df_out[date_col] >= event_ts).astype(int)
+    t_event = int((event_ts - df_out[date_col].min()).days)
+    days_since_event = np.maximum(0, df_out["t"] - t_event)
+
+    shape = _normalize_effect_shape(effect_shape)
+    if shape == "level_slope":
+        df_out["post"] = post
+        df_out["t_post"] = days_since_event * post
+        return df_out, ["post", "t_post"], shape
+
+    if shape == "abrupt_decay":
+        if decay_halflife_days <= 0:
+            raise ValueError("decay_halflife_days must be > 0")
+        df_out["post"] = post
+        decay_rate = np.log(2.0) / float(decay_halflife_days)
+        df_out["decay_post"] = np.exp(-decay_rate * days_since_event) * post
+        return df_out, ["post", "decay_post"], shape
+
+    if shape == "temporary_change":
+        if temporary_window_days < 1:
+            raise ValueError("temporary_window_days must be >= 1")
+        end_ts = event_ts + pd.Timedelta(days=int(temporary_window_days))
+        df_out["post_temp"] = ((df_out[date_col] >= event_ts) & (df_out[date_col] < end_ts)).astype(int)
+        return df_out, ["post_temp"], shape
+
+    raise ValueError(
+        "effect_shape must be one of: 'level_slope', 'abrupt_decay', 'temporary_change'"
+    )
 
 
 def _extract_param_ci(model: Any, term: str) -> Tuple[float, float, float]:
@@ -145,12 +234,22 @@ def fit_its(
     extra_terms: Optional[List[str]] = None,
     cov_type: Optional[str] = "HAC",
     maxlags: int = 7,
+    effect_shape: str = "level_slope",
+    decay_halflife_days: float = 21.0,
+    temporary_window_days: int = 14,
 ) -> ItsResult:
-    """Fit an Interrupted Time Series model (level + trend change)."""
-    df_its = _add_its_terms(df, date_col, event_date)
+    """Fit an Interrupted Time Series model with configurable effect shape."""
+    df_its, event_terms, shape = _add_its_terms_shaped(
+        df,
+        date_col,
+        event_date,
+        effect_shape=effect_shape,
+        decay_halflife_days=decay_halflife_days,
+        temporary_window_days=temporary_window_days,
+    )
     formula = _build_formula(
         y_col,
-        ["t", "post", "t_post"],
+        ["t"] + event_terms,
         controls,
         fe_cols,
         extra_terms,
@@ -163,8 +262,52 @@ def fit_its(
     else:
         model = smf.ols(formula, data=df_its).fit()
 
-    level, level_ci_low, level_ci_high = _extract_param_ci(model, "post")
-    trend, trend_ci_low, trend_ci_high = _extract_param_ci(model, "t_post")
+    level = np.nan
+    level_ci_low = np.nan
+    level_ci_high = np.nan
+    trend = np.nan
+    trend_ci_low = np.nan
+    trend_ci_high = np.nan
+    event_day_effect = np.nan
+    event_day_ci_low = np.nan
+    event_day_ci_high = np.nan
+    long_run_effect = np.nan
+    long_run_ci_low = np.nan
+    long_run_ci_high = np.nan
+    decay_effect = np.nan
+    decay_ci_low = np.nan
+    decay_ci_high = np.nan
+
+    if shape == "level_slope":
+        level, level_ci_low, level_ci_high = _extract_param_ci(model, "post")
+        trend, trend_ci_low, trend_ci_high = _extract_param_ci(model, "t_post")
+        event_day_effect = level
+        event_day_ci_low = level_ci_low
+        event_day_ci_high = level_ci_high
+    elif shape == "abrupt_decay":
+        post_effect, post_ci_low, post_ci_high = _extract_param_ci(model, "post")
+        decay_effect, decay_ci_low, decay_ci_high = _extract_param_ci(model, "decay_post")
+        event_day_effect, event_day_ci_low, event_day_ci_high = _linear_combo_ci(
+            model, {"post": 1.0, "decay_post": 1.0}
+        )
+        level = event_day_effect
+        level_ci_low = event_day_ci_low
+        level_ci_high = event_day_ci_high
+        long_run_effect = post_effect
+        long_run_ci_low = post_ci_low
+        long_run_ci_high = post_ci_high
+    elif shape == "temporary_change":
+        temp, temp_ci_low, temp_ci_high = _extract_param_ci(model, "post_temp")
+        level = temp
+        level_ci_low = temp_ci_low
+        level_ci_high = temp_ci_high
+        event_day_effect = temp
+        event_day_ci_low = temp_ci_low
+        event_day_ci_high = temp_ci_high
+        long_run_effect = 0.0
+        long_run_ci_low = 0.0
+        long_run_ci_high = 0.0
+
     return ItsResult(
         model=model,
         level_effect=level,
@@ -173,6 +316,19 @@ def fit_its(
         trend_effect=trend,
         trend_ci_low=trend_ci_low,
         trend_ci_high=trend_ci_high,
+        effect_shape=shape,
+        event_day_effect=event_day_effect,
+        event_day_ci_low=event_day_ci_low,
+        event_day_ci_high=event_day_ci_high,
+        long_run_effect=long_run_effect,
+        long_run_ci_low=long_run_ci_low,
+        long_run_ci_high=long_run_ci_high,
+        decay_effect=decay_effect,
+        decay_ci_low=decay_ci_low,
+        decay_ci_high=decay_ci_high,
+        decay_halflife_days=decay_halflife_days if shape == "abrupt_decay" else None,
+        temporary_window_days=temporary_window_days if shape == "temporary_change" else None,
+        event_terms=tuple(event_terms),
     )
 
 
@@ -184,17 +340,27 @@ def build_counterfactual_its(
     y_col: str = "metric",
     add_ci: bool = False,
     alpha: float = 0.05,
+    effect_shape: str = "level_slope",
+    decay_halflife_days: float = 21.0,
+    temporary_window_days: int = 14,
 ) -> pd.DataFrame:
     """Add predicted and counterfactual series for ITS (no control).
 
     If add_ci is True, includes counterfactual mean CI and impact CI.
     """
-    df_pred = _add_its_terms(df, date_col, event_date)
+    df_pred, event_terms, _ = _add_its_terms_shaped(
+        df,
+        date_col,
+        event_date,
+        effect_shape=effect_shape,
+        decay_halflife_days=decay_halflife_days,
+        temporary_window_days=temporary_window_days,
+    )
     df_pred["y_hat"] = model.predict(df_pred)
 
     df_cf = df_pred.copy()
-    df_cf["post"] = 0
-    df_cf["t_post"] = 0
+    for term in event_terms:
+        df_cf[term] = 0
     df_pred["y_cf"] = model.predict(df_cf)
     if add_ci:
         pred = model.get_prediction(df_cf)
@@ -206,6 +372,157 @@ def build_counterfactual_its(
             df_pred["impact_ci_high"] = df_pred[y_col] - df_pred["y_cf_lower"]
     df_pred["impact"] = df_pred[y_col] - df_pred["y_cf"]
     return df_pred
+
+
+def compare_effect_shapes(
+    df: pd.DataFrame,
+    event_date: str,
+    date_col: str = "date",
+    y_col: str = "metric",
+    controls: Optional[List[str]] = None,
+    fe_cols: Optional[List[str]] = None,
+    extra_terms: Optional[List[str]] = None,
+    candidate_shapes: Sequence[str] = ("abrupt_decay", "temporary_change", "level_slope"),
+    decay_halflife_grid: Sequence[float] = (7, 14, 21, 30),
+    temporary_window_grid: Sequence[int] = (7, 14, 21, 30),
+    cov_type: Optional[str] = "HAC",
+    maxlags: int = 7,
+) -> pd.DataFrame:
+    """Compare single-event shapes using model fit metrics.
+
+    Returns a ranked DataFrame (best first by BIC, then post RMSE).
+    """
+    event_ts = pd.Timestamp(event_date)
+    rows: List[dict] = []
+    normalized_shapes = [_normalize_effect_shape(s) for s in candidate_shapes]
+
+    for shape in normalized_shapes:
+        if shape == "abrupt_decay":
+            for halflife in decay_halflife_grid:
+                result = fit_its(
+                    df,
+                    event_date,
+                    date_col=date_col,
+                    y_col=y_col,
+                    controls=controls,
+                    fe_cols=fe_cols,
+                    extra_terms=extra_terms,
+                    cov_type=cov_type,
+                    maxlags=maxlags,
+                    effect_shape=shape,
+                    decay_halflife_days=float(halflife),
+                )
+                df_pred = build_counterfactual_its(
+                    df,
+                    result.model,
+                    event_date,
+                    date_col=date_col,
+                    y_col=y_col,
+                    effect_shape=shape,
+                    decay_halflife_days=float(halflife),
+                )
+                post_mask = df_pred[date_col] >= event_ts
+                rmse_post = float(
+                    np.sqrt(np.mean((df_pred.loc[post_mask, y_col] - df_pred.loc[post_mask, "y_hat"]) ** 2))
+                )
+                rows.append(
+                    {
+                        "shape": shape,
+                        "decay_halflife_days": float(halflife),
+                        "temporary_window_days": np.nan,
+                        "aic": float(result.model.aic),
+                        "bic": float(result.model.bic),
+                        "rmse_post": rmse_post,
+                        "event_day_effect": float(result.event_day_effect),
+                        "long_run_effect": float(result.long_run_effect),
+                    }
+                )
+        elif shape == "temporary_change":
+            for window in temporary_window_grid:
+                result = fit_its(
+                    df,
+                    event_date,
+                    date_col=date_col,
+                    y_col=y_col,
+                    controls=controls,
+                    fe_cols=fe_cols,
+                    extra_terms=extra_terms,
+                    cov_type=cov_type,
+                    maxlags=maxlags,
+                    effect_shape=shape,
+                    temporary_window_days=int(window),
+                )
+                df_pred = build_counterfactual_its(
+                    df,
+                    result.model,
+                    event_date,
+                    date_col=date_col,
+                    y_col=y_col,
+                    effect_shape=shape,
+                    temporary_window_days=int(window),
+                )
+                post_mask = df_pred[date_col] >= event_ts
+                rmse_post = float(
+                    np.sqrt(np.mean((df_pred.loc[post_mask, y_col] - df_pred.loc[post_mask, "y_hat"]) ** 2))
+                )
+                rows.append(
+                    {
+                        "shape": shape,
+                        "decay_halflife_days": np.nan,
+                        "temporary_window_days": int(window),
+                        "aic": float(result.model.aic),
+                        "bic": float(result.model.bic),
+                        "rmse_post": rmse_post,
+                        "event_day_effect": float(result.event_day_effect),
+                        "long_run_effect": float(result.long_run_effect),
+                    }
+                )
+        elif shape == "level_slope":
+            result = fit_its(
+                df,
+                event_date,
+                date_col=date_col,
+                y_col=y_col,
+                controls=controls,
+                fe_cols=fe_cols,
+                extra_terms=extra_terms,
+                cov_type=cov_type,
+                maxlags=maxlags,
+                effect_shape=shape,
+            )
+            df_pred = build_counterfactual_its(
+                df,
+                result.model,
+                event_date,
+                date_col=date_col,
+                y_col=y_col,
+                effect_shape=shape,
+            )
+            post_mask = df_pred[date_col] >= event_ts
+            rmse_post = float(
+                np.sqrt(np.mean((df_pred.loc[post_mask, y_col] - df_pred.loc[post_mask, "y_hat"]) ** 2))
+            )
+            rows.append(
+                {
+                    "shape": shape,
+                    "decay_halflife_days": np.nan,
+                    "temporary_window_days": np.nan,
+                    "aic": float(result.model.aic),
+                    "bic": float(result.model.bic),
+                    "rmse_post": rmse_post,
+                    "event_day_effect": float(result.event_day_effect),
+                    "long_run_effect": float(result.long_run_effect),
+                }
+            )
+        else:
+            raise ValueError(
+                "candidate_shapes must contain only: 'level_slope', 'abrupt_decay', 'temporary_change'"
+            )
+
+    out = pd.DataFrame(rows)
+    out = out.sort_values(["bic", "rmse_post"]).reset_index(drop=True)
+    out["rank"] = np.arange(1, len(out) + 1)
+    return out
 
 
 def compute_impact(
@@ -367,6 +684,7 @@ def build_per_event_summaries(
     y_col: str = "metric",
     windows: Sequence[int] = (7, 30, 90),
     exclude_window_days: int = 0,
+    overlap_mode: str = "zero_terms",
 ) -> Dict[str, dict]:
     """Build per-event summaries using model-implied event contributions."""
     df_pred, safe_labels = _add_multi_event_terms(
@@ -375,6 +693,7 @@ def build_per_event_summaries(
         list(event_labels),
         date_col,
         exclude_window_days,
+        overlap_mode=overlap_mode,
     )
     df_pred = df_pred.sort_values(date_col)
 
@@ -422,6 +741,7 @@ def build_per_event_impact_series(
     y_col: str = "metric",
     exclude_window_days: int = 0,
     alpha: float = 0.05,
+    overlap_mode: str = "zero_terms",
 ) -> Dict[str, pd.DataFrame]:
     """Build per-event impact time series from the fitted multi-event model."""
     df_pred, safe_labels = _add_multi_event_terms(
@@ -430,6 +750,7 @@ def build_per_event_impact_series(
         list(event_labels),
         date_col,
         exclude_window_days,
+        overlap_mode=overlap_mode,
     )
     df_pred = df_pred.sort_values(date_col)
 
@@ -530,6 +851,29 @@ def _find_truncation_end_date(
         return None
 
     impacts = post_df[impact_col].values
+    if consecutive_days < 1:
+        consecutive_days = 1
+
+    def find_run(condition: Sequence[bool]) -> Optional[int]:
+        count = 0
+        for idx, ok in enumerate(condition):
+            count = count + 1 if ok else 0
+            if count >= consecutive_days:
+                return idx - consecutive_days + 1
+        return None
+
+    if method in {"ci_only", "ci"}:
+        if "impact_ci_low" not in post_df.columns or "impact_ci_high" not in post_df.columns:
+            return None
+        low = post_df["impact_ci_low"].values
+        high = post_df["impact_ci_high"].values
+        zero_cond = [(l <= 0) and (h >= 0) for l, h in zip(low, high)]
+        zero_idx = find_run(zero_cond)
+        if zero_idx is None:
+            return None
+        end_idx = max(zero_idx - 1, 0)
+        return post_df.iloc[end_idx][date_col]
+
     if method in {"sign_change", "sign_or_zero", "sign_or_ci"}:
         first_idx = None
         for i, val in enumerate(impacts):
@@ -539,16 +883,6 @@ def _find_truncation_end_date(
         if first_idx is None:
             return None
         initial_sign = np.sign(impacts[first_idx])
-        if consecutive_days < 1:
-            consecutive_days = 1
-
-        def find_run(condition):
-            count = 0
-            for idx, ok in enumerate(condition):
-                count = count + 1 if ok else 0
-                if count >= consecutive_days:
-                    return idx - consecutive_days + 1
-            return None
 
         sign_change = [
             (np.sign(val) != initial_sign) and (abs(val) > threshold) for val in impacts
@@ -576,8 +910,6 @@ def _find_truncation_end_date(
         return post_df.iloc[end_idx][date_col]
 
     if method == "threshold":
-        if consecutive_days < 1:
-            return None
         values = post_df[impact_col].abs().values
         for i in range(len(values) - consecutive_days + 1):
             window = values[i : i + consecutive_days]
@@ -959,6 +1291,7 @@ def _add_multi_event_terms(
     event_labels: Optional[List[str]] = None,
     date_col: str = "date",
     exclude_window_days: int = 0,
+    overlap_mode: str = "zero_terms",
 ) -> Tuple[pd.DataFrame, List[str]]:
     """Add indicator and trend terms for multiple events.
     
@@ -974,6 +1307,9 @@ def _add_multi_event_terms(
         Date column name
     exclude_window_days : int
         Days to exclude around each event to avoid overlap contamination
+    overlap_mode : str
+        How to handle overlap windows when exclude_window_days > 0:
+        "zero_terms" (default), "drop_rows", or "none".
     
     Returns
     -------
@@ -989,8 +1325,12 @@ def _add_multi_event_terms(
         event_labels = [f"event_{i+1}" for i in range(len(event_dates))]
     if len(event_labels) != len(event_dates):
         raise ValueError("event_labels and event_dates must have the same length")
+    mode = str(overlap_mode).strip().lower().replace("-", "_")
+    if mode not in {"zero_terms", "drop_rows", "none"}:
+        raise ValueError("overlap_mode must be 'zero_terms', 'drop_rows' or 'none'")
 
     safe_labels = _normalize_event_labels(event_labels)
+    drop_mask = pd.Series(False, index=df_out.index)
     
     for i, (event_date, safe_label) in enumerate(zip(event_dates, safe_labels)):
         event_ts = pd.Timestamp(event_date)
@@ -1008,10 +1348,15 @@ def _add_multi_event_terms(
         if exclude_window_days > 0 and i < len(event_dates) - 1:
             next_event = pd.Timestamp(event_dates[i + 1])
             overlap_start = next_event - pd.Timedelta(days=exclude_window_days)
-            df_out.loc[
-                (df_out[date_col] >= overlap_start) & (df_out[date_col] < next_event),
-                post_col,
-            ] = 0
+            overlap_mask = (df_out[date_col] >= overlap_start) & (df_out[date_col] < next_event)
+            if mode == "zero_terms":
+                # Keep level and trend terms aligned inside excluded overlap windows.
+                df_out.loc[overlap_mask, [post_col, trend_col]] = 0
+            elif mode == "drop_rows":
+                drop_mask |= overlap_mask
+
+    if mode == "drop_rows" and drop_mask.any():
+        df_out = df_out.loc[~drop_mask].copy()
     
     return df_out, safe_labels
 
@@ -1027,6 +1372,7 @@ def fit_multi_event(
     exclude_window_days: int = 0,
     cov_type: str = "HAC",
     maxlags: int = 7,
+    overlap_mode: str = "zero_terms",
 ) -> MultiEventResult:
     """Fit ITS model with multiple events.
     
@@ -1048,6 +1394,9 @@ def fit_multi_event(
         Fixed effect columns (categorical)
     exclude_window_days : int
         Days to exclude around events to avoid contamination
+    overlap_mode : str
+        Overlap strategy when exclude_window_days > 0:
+        "zero_terms", "drop_rows", or "none".
     cov_type : str
         Covariance type for standard errors
     maxlags : int
@@ -1063,7 +1412,7 @@ def fit_multi_event(
         raise ValueError("event_labels and event_dates must have the same length")
     
     df_me, safe_labels = _add_multi_event_terms(
-        df, event_dates, event_labels, date_col, exclude_window_days
+        df, event_dates, event_labels, date_col, exclude_window_days, overlap_mode=overlap_mode
     )
     
     # Build formula
@@ -1101,23 +1450,25 @@ def fit_multi_event(
             "trend_ci_high": float(trend_ci[1]),
         }
     
-    # Combined effect (sum of levels)
-    combined = sum(e["level_effect"] for e in event_effects.values() if np.isfinite(e["level_effect"]))
-    
-    # Approximate combined CI (conservative - sum of abs deviations)
-    ci_widths = [
-        (e["level_ci_high"] - e["level_ci_low"]) / 2
-        for e in event_effects.values()
-        if np.isfinite(e["level_ci_high"])
-    ]
-    combined_se = np.sqrt(sum(w**2 for w in ci_widths))
+    # Combined level effect from covariance of post terms.
+    post_terms = [f"post_{safe}" for safe in safe_labels if f"post_{safe}" in model.params.index]
+    if post_terms:
+        weights = np.ones(len(post_terms), dtype=float)
+        params = model.params.loc[post_terms].values.astype(float)
+        combined = float(weights @ params)
+        cov = model.cov_params().loc[post_terms, post_terms].values.astype(float)
+        var = float(weights @ cov @ weights)
+        combined_se = float(np.sqrt(max(var, 0.0)))
+    else:
+        combined = np.nan
+        combined_se = np.nan
     
     return MultiEventResult(
         model=model,
         event_effects=event_effects,
         combined_effect=combined,
-        combined_ci_low=combined - 1.96 * combined_se,
-        combined_ci_high=combined + 1.96 * combined_se,
+        combined_ci_low=combined - 1.96 * combined_se if np.isfinite(combined_se) else np.nan,
+        combined_ci_high=combined + 1.96 * combined_se if np.isfinite(combined_se) else np.nan,
     )
 
 
@@ -1131,6 +1482,7 @@ def build_counterfactual_multi_event(
     exclude_window_days: int = 0,
     add_ci: bool = False,
     alpha: float = 0.05,
+    overlap_mode: str = "zero_terms",
 ) -> pd.DataFrame:
     """Build counterfactual for multi-event model.
     
@@ -1150,6 +1502,8 @@ def build_counterfactual_multi_event(
         Outcome column
     exclude_window_days : int
         Days to exclude around events to match fit_multi_event
+    overlap_mode : str
+        Overlap strategy used when adding event terms.
     add_ci : bool
         Whether to add counterfactual mean CI and impact CI
     alpha : float
@@ -1171,6 +1525,7 @@ def build_counterfactual_multi_event(
         event_labels,
         date_col,
         exclude_window_days,
+        overlap_mode=overlap_mode,
     )
     df_pred["y_hat"] = model.predict(df_pred)
     
@@ -1220,6 +1575,11 @@ def run_placebo_test(
     pre_period_only: bool = True,
     seed: int = 42,
     alpha: float = 0.05,
+    effect_shape: str = "level_slope",
+    decay_halflife_days: float = 21.0,
+    temporary_window_days: int = 14,
+    cov_type: Optional[str] = "HAC",
+    maxlags: int = 7,
 ) -> PlaceboResult:
     """Run placebo test by fitting model at random pre-period dates.
     
@@ -1245,6 +1605,10 @@ def run_placebo_test(
         Random seed
     alpha : float
         Significance level
+    cov_type : str, optional
+        Covariance type for ITS during placebo re-fits.
+    maxlags : int
+        Max lags for HAC when cov_type="HAC".
     
     Returns
     -------
@@ -1255,7 +1619,17 @@ def run_placebo_test(
     
     # Get true effect
     true_result = fit_its(
-        df, true_event_date, date_col, y_col, controls, fe_cols
+        df,
+        true_event_date,
+        date_col,
+        y_col,
+        controls,
+        fe_cols,
+        effect_shape=effect_shape,
+        decay_halflife_days=decay_halflife_days,
+        temporary_window_days=temporary_window_days,
+        cov_type=cov_type,
+        maxlags=maxlags,
     )
     true_effect = true_result.level_effect
     
@@ -1295,7 +1669,17 @@ def run_placebo_test(
         
         try:
             placebo_result = fit_its(
-                df, placebo_date_str, date_col, y_col, controls, fe_cols
+                df,
+                placebo_date_str,
+                date_col,
+                y_col,
+                controls,
+                fe_cols,
+                effect_shape=effect_shape,
+                decay_halflife_days=decay_halflife_days,
+                temporary_window_days=temporary_window_days,
+                cov_type=cov_type,
+                maxlags=maxlags,
             )
             placebo_effects.append(placebo_result.level_effect)
             placebo_date_strs.append(placebo_date_str)
@@ -1568,6 +1952,10 @@ class AnalysisResult:
     summary: Optional[dict] = None
     per_event_summaries: Optional[Dict[str, dict]] = None
     per_event_impacts: Optional[Dict[str, pd.DataFrame]] = None
+    shape_comparison: Optional[pd.DataFrame] = None
+    selected_shape: Optional[str] = None
+    selected_shape_params: Optional[dict] = None
+    truncation_params: Optional[dict] = None
     duration: Optional[dict] = None
     message: Optional[str] = None
 
@@ -1615,6 +2003,101 @@ class EventImpactAnalyzer:
         self._df_impact: Optional[pd.DataFrame] = None
         self._df_impact_truncated: Optional[pd.DataFrame] = None
 
+    def _resolve_truncation_params(
+        self,
+        truncate_enabled: Optional[bool],
+        truncate_method: Optional[str],
+        truncate_threshold: Optional[float],
+        truncate_consecutive_days: Optional[int],
+    ) -> Tuple[bool, str, float, int]:
+        defaults = {
+            "enabled": True,
+            "method": "sign_or_ci",
+            "threshold": 0.0,
+            "consecutive_days": 7,
+        }
+        if self._results is not None and self._results.truncation_params:
+            defaults.update(self._results.truncation_params)
+
+        enabled = defaults["enabled"] if truncate_enabled is None else bool(truncate_enabled)
+        method = defaults["method"] if truncate_method is None else str(truncate_method)
+        threshold = (
+            float(defaults["threshold"])
+            if truncate_threshold is None
+            else float(truncate_threshold)
+        )
+        consecutive_days = (
+            int(defaults["consecutive_days"])
+            if truncate_consecutive_days is None
+            else int(truncate_consecutive_days)
+        )
+        return enabled, method, threshold, consecutive_days
+
+    def _resolve_single_event_shape(
+        self,
+        event_date: str,
+        controls: Optional[List[str]],
+        fe_cols: Optional[List[str]],
+        effect_shape: str,
+        decay_halflife_days: float,
+        temporary_window_days: int,
+        auto_shape_candidates: Sequence[str],
+        auto_decay_halflife_grid: Sequence[float],
+        auto_temporary_window_grid: Sequence[int],
+        cov_type: Optional[str],
+        maxlags: int,
+    ) -> Tuple[str, float, int, Optional[pd.DataFrame], Optional[dict]]:
+        shape_normalized = _normalize_effect_shape(effect_shape)
+        if shape_normalized not in {"auto", "best"}:
+            return (
+                shape_normalized,
+                float(decay_halflife_days),
+                int(temporary_window_days),
+                None,
+                {"shape": shape_normalized},
+            )
+
+        shape_cmp = compare_effect_shapes(
+            self.df,
+            event_date=event_date,
+            date_col=self.date_col,
+            y_col=self.y_col,
+            controls=controls,
+            fe_cols=fe_cols,
+            candidate_shapes=auto_shape_candidates,
+            decay_halflife_grid=auto_decay_halflife_grid,
+            temporary_window_grid=auto_temporary_window_grid,
+            cov_type=cov_type,
+            maxlags=maxlags,
+        )
+        if shape_cmp.empty:
+            return (
+                "level_slope",
+                float(decay_halflife_days),
+                int(temporary_window_days),
+                shape_cmp,
+                {"shape": "level_slope"},
+            )
+
+        best = shape_cmp.iloc[0]
+        best_shape = str(best["shape"])
+        best_decay = float(best["decay_halflife_days"]) if np.isfinite(best["decay_halflife_days"]) else float(decay_halflife_days)
+        best_temp = int(best["temporary_window_days"]) if np.isfinite(best["temporary_window_days"]) else int(temporary_window_days)
+        return (
+            best_shape,
+            best_decay,
+            best_temp,
+            shape_cmp,
+            {
+                "shape": best_shape,
+                "rank": int(best["rank"]),
+                "bic": float(best["bic"]),
+                "rmse_post": float(best["rmse_post"]),
+                "decay_halflife_days": best_decay if best_shape == "abrupt_decay" else None,
+                "temporary_window_days": best_temp if best_shape == "temporary_change" else None,
+            },
+        )
+
     def _prepare_impact_summary(
         self,
         df_pred: pd.DataFrame,
@@ -1630,6 +2113,10 @@ class EventImpactAnalyzer:
     ) -> Tuple[pd.DataFrame, Optional[pd.DataFrame], dict]:
         event_dates_list = list(event_dates)
         df_impact = compute_impact(df_pred, self.y_col, self.date_col)
+        if "y_hat" in df_impact.columns and "y_cf" in df_impact.columns:
+            df_impact = df_impact.sort_values(self.date_col)
+            df_impact["impact_model"] = df_impact["y_hat"] - df_impact["y_cf"]
+            df_impact["impact_cum_model"] = df_impact["impact_model"].cumsum()
 
         if impact_source not in {"observed", "model"}:
             raise ValueError("impact_source must be 'observed' or 'model'")
@@ -1732,6 +2219,14 @@ class EventImpactAnalyzer:
         n_placebos: int = 50,
         use_bsts: bool = False,
         bsts_covariates: Optional[List[str]] = None,
+        effect_shape: str = "auto",
+        decay_halflife_days: float = 21.0,
+        temporary_window_days: int = 14,
+        auto_shape_candidates: Sequence[str] = ("abrupt_decay", "temporary_change", "level_slope"),
+        auto_decay_halflife_grid: Sequence[float] = (7, 14, 21, 30, 45),
+        auto_temporary_window_grid: Sequence[int] = (7, 14, 21, 30),
+        cov_type: Optional[str] = "HAC",
+        maxlags: int = 7,
     ) -> AnalysisResult:
         """Analyze impact of a single event.
         
@@ -1745,6 +2240,23 @@ class EventImpactAnalyzer:
             Control variables for ITS
         fe_cols : list, optional
             Fixed effect columns
+        effect_shape : str
+            Single-event shape: "auto" (default), "level_slope", "abrupt_decay"
+            (abrupt + decay to new level), or "temporary_change".
+        decay_halflife_days : float
+            Half-life for "abrupt_decay" (days).
+        temporary_window_days : int
+            Duration in days for "temporary_change".
+        auto_shape_candidates : sequence
+            Candidate shapes used when effect_shape="auto".
+        auto_decay_halflife_grid : sequence
+            Half-life grid tested for abrupt_decay when effect_shape="auto".
+        auto_temporary_window_grid : sequence
+            Duration grid tested for temporary_change when effect_shape="auto".
+        cov_type : str, optional
+            Covariance type for ITS ("HAC" by default).
+        maxlags : int
+            Max lags for HAC standard errors.
         windows : sequence
             Windows for summary (7, 30, 90 days)
         duration_alpha : float
@@ -1754,7 +2266,8 @@ class EventImpactAnalyzer:
         truncate_effects : bool
             Whether to truncate the impact series for summaries
         truncate_method : str
-            Truncation method: "sign_or_ci", "sign_or_zero", "sign_change" or "threshold"
+            Truncation method: "sign_or_ci", "sign_or_zero", "sign_change",
+            "ci_only"/"ci" or "threshold"
         truncate_threshold : float
             Threshold for truncation when method="threshold"
         truncate_consecutive_days : int
@@ -1773,6 +2286,25 @@ class EventImpactAnalyzer:
         AnalysisResult
         """
         event_info = EventInfo(date=event_date, label=label)
+        (
+            selected_shape,
+            selected_decay_halflife,
+            selected_temporary_window,
+            shape_comparison,
+            selected_shape_params,
+        ) = self._resolve_single_event_shape(
+            event_date=event_date,
+            controls=controls,
+            fe_cols=fe_cols,
+            effect_shape=effect_shape,
+            decay_halflife_days=decay_halflife_days,
+            temporary_window_days=temporary_window_days,
+            auto_shape_candidates=auto_shape_candidates,
+            auto_decay_halflife_grid=auto_decay_halflife_grid,
+            auto_temporary_window_grid=auto_temporary_window_grid,
+            cov_type=cov_type,
+            maxlags=maxlags,
+        )
         
         # Fit ITS
         its_result = fit_its(
@@ -1782,6 +2314,11 @@ class EventImpactAnalyzer:
             self.y_col,
             controls,
             fe_cols,
+            cov_type=cov_type,
+            maxlags=maxlags,
+            effect_shape=selected_shape,
+            decay_halflife_days=selected_decay_halflife,
+            temporary_window_days=selected_temporary_window,
         )
         
         # Build counterfactual
@@ -1793,6 +2330,9 @@ class EventImpactAnalyzer:
             self.y_col,
             add_ci=True,
             alpha=duration_alpha,
+            effect_shape=selected_shape,
+            decay_halflife_days=selected_decay_halflife,
+            temporary_window_days=selected_temporary_window,
         )
         df_impact, df_impact_truncated, summary = self._prepare_impact_summary(
             df_pred,
@@ -1817,6 +2357,12 @@ class EventImpactAnalyzer:
         
         # Business message
         message = format_business_message(summary, duration, event_label=label)
+        if its_result.effect_shape == "abrupt_decay" and its_result.decay_halflife_days is not None:
+            message += f" Shape estimado: abrupt_decay (half-life ~{its_result.decay_halflife_days:.0f}d)."
+        elif its_result.effect_shape == "temporary_change" and its_result.temporary_window_days is not None:
+            message += f" Shape estimado: temporary_change (janela ~{its_result.temporary_window_days}d)."
+        else:
+            message += f" Shape estimado: {its_result.effect_shape}."
         
         # Optional: placebo test
         placebo_result = None
@@ -1829,6 +2375,11 @@ class EventImpactAnalyzer:
                 controls,
                 fe_cols,
                 n_placebos=n_placebos,
+                effect_shape=selected_shape,
+                decay_halflife_days=selected_decay_halflife,
+                temporary_window_days=selected_temporary_window,
+                cov_type=cov_type,
+                maxlags=maxlags,
             )
         
         # Optional: BSTS
@@ -1854,11 +2405,109 @@ class EventImpactAnalyzer:
             df_impact=df_impact,
             df_impact_truncated=self._df_impact_truncated,
             summary=summary,
+            shape_comparison=shape_comparison,
+            selected_shape=its_result.effect_shape,
+            selected_shape_params=selected_shape_params,
+            truncation_params={
+                "enabled": bool(truncate_effects),
+                "method": truncate_method,
+                "threshold": float(truncate_threshold),
+                "consecutive_days": int(truncate_consecutive_days),
+            },
             duration=duration,
             message=message,
         )
         
         return self._results
+
+    def compare_shapes(
+        self,
+        event_date: str,
+        controls: Optional[List[str]] = None,
+        fe_cols: Optional[List[str]] = None,
+        extra_terms: Optional[List[str]] = None,
+        candidate_shapes: Sequence[str] = ("abrupt_decay", "temporary_change", "level_slope"),
+        decay_halflife_grid: Sequence[float] = (7, 14, 21, 30),
+        temporary_window_grid: Sequence[int] = (7, 14, 21, 30),
+        cov_type: Optional[str] = "HAC",
+        maxlags: int = 7,
+    ) -> pd.DataFrame:
+        """Compare shape candidates and return ranked fit metrics."""
+        return compare_effect_shapes(
+            self.df,
+            event_date=event_date,
+            date_col=self.date_col,
+            y_col=self.y_col,
+            controls=controls,
+            fe_cols=fe_cols,
+            extra_terms=extra_terms,
+            candidate_shapes=candidate_shapes,
+            decay_halflife_grid=decay_halflife_grid,
+            temporary_window_grid=temporary_window_grid,
+            cov_type=cov_type,
+            maxlags=maxlags,
+        )
+
+    def plot_shape_tradeoffs(
+        self,
+        shape_table: Optional[pd.DataFrame] = None,
+        x_metric: str = "bic",
+        y_metric: str = "rmse_post",
+        annotate_top: int = 5,
+        figsize: Tuple[int, int] = (10, 5),
+    ) -> plt.Axes:
+        """Plot trade-offs for shape candidates."""
+        table = shape_table
+        if table is None:
+            if self._results is None or self._results.shape_comparison is None:
+                raise ValueError(
+                    "No shape comparison found. Run analyze_event(effect_shape='auto') or pass shape_table."
+                )
+            table = self._results.shape_comparison
+
+        try:
+            from visualizations import plot_shape_tradeoffs
+        except ImportError:
+            from .visualizations import plot_shape_tradeoffs
+
+        return plot_shape_tradeoffs(
+            table,
+            x_metric=x_metric,
+            y_metric=y_metric,
+            annotate_top=annotate_top,
+            figsize=figsize,
+        )
+
+    def plot_effect_shape(
+        self,
+        pre_periods: int = 14,
+        post_periods: int = 90,
+        figsize: Tuple[int, int] = (10, 5),
+    ) -> plt.Axes:
+        """Plot estimated effect shape in event time."""
+        if self._results is None or self._df_impact is None:
+            raise ValueError("Run analyze_event() first")
+        if len(self._results.events) != 1:
+            raise ValueError("plot_effect_shape() is available for single-event analysis only")
+
+        try:
+            from visualizations import plot_effect_shape
+        except ImportError:
+            from .visualizations import plot_effect_shape
+
+        event_date = self._results.events[0].date
+        shape = self._results.its_result.effect_shape if self._results.its_result else "shape"
+        return plot_effect_shape(
+            self._df_impact,
+            event_date=event_date,
+            date_col=self.date_col,
+            model_impact_col="impact_model",
+            observed_impact_col="impact",
+            pre_periods=pre_periods,
+            post_periods=post_periods,
+            title=f"Shape do Efeito ({shape})",
+            figsize=figsize,
+        )
     
     def analyze_events(
         self,
@@ -1873,6 +2522,7 @@ class EventImpactAnalyzer:
         truncate_method: str = "sign_or_ci",
         truncate_threshold: float = 0.0,
         truncate_consecutive_days: int = 7,
+        overlap_mode: str = "zero_terms",
     ) -> AnalysisResult:
         """Analyze impact of multiple events with potential overlap.
         
@@ -1888,6 +2538,9 @@ class EventImpactAnalyzer:
             Fixed effects
         exclude_window_days : int
             Days to exclude around events to reduce contamination
+        overlap_mode : str
+            Overlap strategy when exclude_window_days > 0:
+            "zero_terms", "drop_rows", or "none".
         windows : sequence
             Windows for summary
         impact_source : str
@@ -1895,7 +2548,8 @@ class EventImpactAnalyzer:
         truncate_effects : bool
             Whether to truncate the combined impact using per-event rules
         truncate_method : str
-            Truncation method: "sign_or_ci", "sign_or_zero", "sign_change" or "threshold"
+            Truncation method: "sign_or_ci", "sign_or_zero", "sign_change",
+            "ci_only"/"ci" or "threshold"
         truncate_threshold : float
             Threshold for truncation when method="threshold"
         truncate_consecutive_days : int
@@ -1922,8 +2576,12 @@ class EventImpactAnalyzer:
             self.y_col,
             controls,
             fe_cols,
-            exclude_window_days,
+            exclude_window_days=exclude_window_days,
+            overlap_mode=overlap_mode,
         )
+
+        # For models trained by dropping overlap rows, keep full terms at prediction time.
+        overlap_mode_pred = "none" if str(overlap_mode).strip().lower().replace("-", "_") == "drop_rows" else overlap_mode
         
         # Build counterfactual
         df_pred = build_counterfactual_multi_event(
@@ -1934,6 +2592,7 @@ class EventImpactAnalyzer:
             self.date_col,
             self.y_col,
             exclude_window_days=exclude_window_days,
+            overlap_mode=overlap_mode_pred,
         )
         
         per_event_impacts = build_per_event_impact_series(
@@ -1944,6 +2603,7 @@ class EventImpactAnalyzer:
             date_col=self.date_col,
             y_col=self.y_col,
             exclude_window_days=exclude_window_days,
+            overlap_mode=overlap_mode_pred,
         )
 
         df_impact, df_impact_truncated, summary = self._prepare_impact_summary(
@@ -2006,6 +2666,12 @@ class EventImpactAnalyzer:
             summary=summary,
             per_event_summaries=per_event_summaries,
             per_event_impacts=per_event_impacts,
+            truncation_params={
+                "enabled": bool(truncate_effects),
+                "method": truncate_method,
+                "threshold": float(truncate_threshold),
+                "consecutive_days": int(truncate_consecutive_days),
+            },
             duration=duration,
             message=message,
         )
@@ -2016,10 +2682,10 @@ class EventImpactAnalyzer:
         self,
         save_path: Optional[str] = None,
         figsize: Tuple[int, int] = (14, 10),
-        truncate_per_event: bool = True,
-        truncate_method: str = "sign_or_ci",
-        truncate_threshold: float = 0.0,
-        truncate_consecutive_days: int = 7,
+        truncate_per_event: Optional[bool] = None,
+        truncate_method: Optional[str] = None,
+        truncate_threshold: Optional[float] = None,
+        truncate_consecutive_days: Optional[int] = None,
         include_per_event: Optional[bool] = None,
     ) -> plt.Figure:
         """Plot executive summary dashboard.
@@ -2031,13 +2697,14 @@ class EventImpactAnalyzer:
         figsize : tuple
             Figure size
         truncate_per_event : bool
-            Whether to truncate per-event plots (multi-event only)
+            Whether to truncate per-event plots (multi-event only). If None, reuses
+            the truncation choice from analyze_event(s).
         truncate_method : str
-            Truncation method: "sign_or_ci", "sign_or_zero", "sign_change" or "threshold"
+            Truncation method. If None, reuses analyze_event(s) method.
         truncate_threshold : float
-            Threshold for truncation when method="threshold"
+            Threshold for truncation when method="threshold". If None, reuses analyze.
         truncate_consecutive_days : int
-            Consecutive days for threshold truncation
+            Consecutive days for truncation checks. If None, reuses analyze.
         include_per_event : bool, optional
             Whether to include per-event plots in multi-event summaries
         
@@ -2055,6 +2722,17 @@ class EventImpactAnalyzer:
         
         event_dates = [e.date for e in self._results.events]
         event_labels = [e.label for e in self._results.events]
+        (
+            truncate_per_event_resolved,
+            truncate_method_resolved,
+            truncate_threshold_resolved,
+            truncate_consecutive_days_resolved,
+        ) = self._resolve_truncation_params(
+            truncate_per_event,
+            truncate_method,
+            truncate_threshold,
+            truncate_consecutive_days,
+        )
         event_effects = None
         per_event_impacts = None
         if hasattr(self._results.its_result, "event_effects"):
@@ -2062,20 +2740,20 @@ class EventImpactAnalyzer:
         if self._results.per_event_impacts:
             per_event_impacts = self._results.per_event_impacts
         impact_df = None
-        if truncate_per_event:
+        if truncate_per_event_resolved:
             if len(event_dates) == 1:
                 impact_df = _truncate_impact_series_local(
                     self._df_impact,
                     event_date=pd.Timestamp(event_dates[0]),
                     date_col=self.date_col,
                     impact_col="impact",
-                    method=truncate_method,
-                    threshold=truncate_threshold,
-                    consecutive_days=truncate_consecutive_days,
+                    method=truncate_method_resolved,
+                    threshold=truncate_threshold_resolved,
+                    consecutive_days=truncate_consecutive_days_resolved,
                 )
             elif self._results.df_impact_truncated is not None:
                 impact_df = self._results.df_impact_truncated
-        
+
         return plot_executive_summary(
             self._df_impact,
             event_dates=event_dates,
@@ -2089,10 +2767,10 @@ class EventImpactAnalyzer:
             y_col=self.y_col,
             figsize=figsize,
             save_path=save_path,
-            truncate_per_event=truncate_per_event,
-            truncate_method=truncate_method,
-            truncate_threshold=truncate_threshold,
-            truncate_consecutive_days=truncate_consecutive_days,
+            truncate_per_event=truncate_per_event_resolved,
+            truncate_method=truncate_method_resolved,
+            truncate_threshold=truncate_threshold_resolved,
+            truncate_consecutive_days=truncate_consecutive_days_resolved,
             include_per_event=include_per_event,
         )
 
@@ -2100,10 +2778,10 @@ class EventImpactAnalyzer:
         self,
         windows: Sequence[int] = (7, 30),
         include_total: bool = True,
-        truncate: bool = True,
-        truncate_method: str = "sign_or_ci",
-        truncate_threshold: float = 0.0,
-        truncate_consecutive_days: int = 7,
+        truncate: Optional[bool] = None,
+        truncate_method: Optional[str] = None,
+        truncate_threshold: Optional[float] = None,
+        truncate_consecutive_days: Optional[int] = None,
         include_stacked: bool = True,
         stacked_freq: str = "W",
         figsize: Tuple[int, int] = (14, 8),
@@ -2119,6 +2797,17 @@ class EventImpactAnalyzer:
 
         event_dates = [e.date for e in self._results.events]
         event_labels = [e.label for e in self._results.events]
+        (
+            truncate_resolved,
+            truncate_method_resolved,
+            truncate_threshold_resolved,
+            truncate_consecutive_days_resolved,
+        ) = self._resolve_truncation_params(
+            truncate,
+            truncate_method,
+            truncate_threshold,
+            truncate_consecutive_days,
+        )
         return plot_per_event_details(
             self._results.per_event_impacts,
             event_dates=event_dates,
@@ -2128,10 +2817,10 @@ class EventImpactAnalyzer:
             date_col=self.date_col,
             impact_col="impact",
             impact_cum_col="impact_cum",
-            truncate=truncate,
-            truncate_method=truncate_method,
-            truncate_threshold=truncate_threshold,
-            truncate_consecutive_days=truncate_consecutive_days,
+            truncate=truncate_resolved,
+            truncate_method=truncate_method_resolved,
+            truncate_threshold=truncate_threshold_resolved,
+            truncate_consecutive_days=truncate_consecutive_days_resolved,
             include_stacked=include_stacked,
             stacked_freq=stacked_freq,
             figsize=figsize,
