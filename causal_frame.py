@@ -984,8 +984,10 @@ def build_truncation_mask(
             consecutive_days=truncate_consecutive_days,
         )
         if end_date is None:
-            continue
-        mask |= (base_dates >= date_map[label]) & (base_dates <= end_date)
+            # No truncation trigger for this event: keep entire post-period active.
+            mask |= base_dates >= date_map[label]
+        else:
+            mask |= (base_dates >= date_map[label]) & (base_dates <= end_date)
     return mask
 
 
@@ -2210,7 +2212,7 @@ class EventImpactAnalyzer:
         fe_cols: Optional[List[str]] = None,
         windows: Sequence[int] = (7, 30, 90),
         duration_alpha: float = 0.05,
-        duration_consecutive_days: int = 7,
+        duration_consecutive_days: Optional[int] = None,
         truncate_effects: bool = True,
         truncate_method: str = "sign_or_ci",
         truncate_threshold: float = 0.0,
@@ -2261,8 +2263,10 @@ class EventImpactAnalyzer:
             Windows for summary (7, 30, 90 days)
         duration_alpha : float
             Alpha for impact CI used in duration (0.10=90%, 0.05=95%, 0.01=99%)
-        duration_consecutive_days : int
-            Consecutive days with CI including zero to mark end of effect
+        duration_consecutive_days : int, optional
+            Consecutive days with CI including zero to mark end of effect.
+            If None (default), reuses truncate_consecutive_days so reporting
+            duration and truncation policy stay aligned.
         truncate_effects : bool
             Whether to truncate the impact series for summaries
         truncate_method : str
@@ -2286,6 +2290,10 @@ class EventImpactAnalyzer:
         AnalysisResult
         """
         event_info = EventInfo(date=event_date, label=label)
+        truncate_consecutive_days = int(truncate_consecutive_days)
+        if duration_consecutive_days is None:
+            duration_consecutive_days = truncate_consecutive_days
+        duration_consecutive_days = int(duration_consecutive_days)
         (
             selected_shape,
             selected_decay_halflife,

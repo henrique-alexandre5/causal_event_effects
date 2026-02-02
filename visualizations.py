@@ -789,73 +789,31 @@ def _truncate_impact_series(
     consecutive_days: int,
 ) -> pd.DataFrame:
     df_sorted = df.sort_values(date_col).copy()
-    post_df = df_sorted[df_sorted[date_col] >= event_date]
-    if post_df.empty:
-        return df_sorted
-
-    impacts = post_df[impact_col].values
-    end_date = None
     if consecutive_days < 1:
         consecutive_days = 1
 
-    def find_run(condition: Sequence[bool]) -> Optional[int]:
-        count = 0
-        for idx, ok in enumerate(condition):
-            count = count + 1 if ok else 0
-            if count >= consecutive_days:
-                return idx - consecutive_days + 1
-        return None
+    # Reuse core truncation rule so analysis and plotting stay perfectly aligned.
+    try:
+        from causal_frame import _find_truncation_end_date
+    except ImportError:
+        from .causal_frame import _find_truncation_end_date
 
-    if method in {"ci_only", "ci"}:
-        if ci_low_col and ci_high_col and ci_low_col in post_df.columns:
-            low = post_df[ci_low_col].values
-            high = post_df[ci_high_col].values
-            zero_cond = [(l <= 0) and (h >= 0) for l, h in zip(low, high)]
-            zero_idx = find_run(zero_cond)
-            if zero_idx is not None:
-                end_idx = max(zero_idx - 1, 0)
-                end_date = post_df.iloc[end_idx][date_col]
+    df_for_rule = df_sorted.copy()
+    if ci_low_col and ci_high_col and ci_low_col in df_for_rule.columns and ci_high_col in df_for_rule.columns:
+        if ci_low_col != "impact_ci_low":
+            df_for_rule["impact_ci_low"] = df_for_rule[ci_low_col]
+        if ci_high_col != "impact_ci_high":
+            df_for_rule["impact_ci_high"] = df_for_rule[ci_high_col]
 
-    if method in {"sign_change", "sign_or_zero", "sign_or_ci"}:
-        first_idx = None
-        for i, val in enumerate(impacts):
-            if abs(val) > threshold:
-                first_idx = i
-                break
-        if first_idx is not None:
-            initial_sign = np.sign(impacts[first_idx])
-
-            sign_change = [
-                (np.sign(val) != initial_sign) and (abs(val) > threshold) for val in impacts
-            ]
-            sign_idx = find_run(sign_change)
-
-            zero_idx = None
-            if method in {"sign_or_zero", "sign_or_ci"}:
-                if method == "sign_or_zero":
-                    zero_cond = [abs(val) <= threshold for val in impacts]
-                else:
-                    if ci_low_col and ci_high_col and ci_low_col in post_df.columns:
-                        low = post_df[ci_low_col].values
-                        high = post_df[ci_high_col].values
-                        zero_cond = [(l <= 0) and (h >= 0) for l, h in zip(low, high)]
-                    else:
-                        zero_cond = [abs(val) <= threshold for val in impacts]
-                zero_idx = find_run(zero_cond)
-
-            candidates = [idx for idx in [sign_idx, zero_idx] if idx is not None]
-            if candidates:
-                start_idx = min(candidates)
-                end_idx = max(start_idx - 1, 0)
-                end_date = post_df.iloc[end_idx][date_col]
-
-    if method == "threshold" and end_date is None:
-        values = post_df[impact_col].abs().values
-        for i in range(len(values) - consecutive_days + 1):
-            window = values[i : i + consecutive_days]
-            if (window <= threshold).all():
-                end_date = post_df.iloc[i - 1][date_col] if i > 0 else post_df.iloc[0][date_col]
-                break
+    end_date = _find_truncation_end_date(
+        df_for_rule,
+        event_date=event_date,
+        date_col=date_col,
+        impact_col=impact_col,
+        method=method,
+        threshold=threshold,
+        consecutive_days=consecutive_days,
+    )
 
     if end_date is None:
         return df_sorted

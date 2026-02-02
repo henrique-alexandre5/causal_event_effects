@@ -116,3 +116,24 @@ def test_plot_defaults_reuse_analyze_truncation_params():
     assert method == "threshold"
     assert np.isclose(threshold, 1.5)
     assert consecutive_days == 3
+
+
+def test_analyze_event_duration_defaults_to_truncation_window():
+    df = _make_linear_data(
+        start_date="2023-01-01",
+        periods=170,
+        event_date="2023-03-01",
+        level_effect=-9.0,
+        slope_effect=-0.08,
+    )
+    analyzer = EventImpactAnalyzer(df, date_col="date", y_col="metric")
+    result = analyzer.analyze_event(
+        event_date="2023-03-01",
+        truncate_consecutive_days=5,
+        duration_consecutive_days=None,
+        cov_type=None,
+        windows=(30,),
+    )
+
+    assert result.duration is not None
+    assert result.duration["consecutive_days"] == 5
