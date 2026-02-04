@@ -1,14 +1,12 @@
 """Reusable ITS-only helpers for event impact analysis.
 
 This module focuses on Interrupted Time Series (ITS) for cases without a control series.
-Includes support for multiple events with overlap, placebo tests, and CausalImpact (BSTS).
+Includes support for multiple events with overlap and placebo tests.
 
 References
 ----------
 - Bernal, J. L., Cummins, S., & Gasparrini, A. (2017). Interrupted time series regression
   for the evaluation of public health interventions: a tutorial. IJE 46(1), 348-355.
-- Brodersen, K. H., et al. (2015). Inferring causal impact using Bayesian structural
-  time-series models. Ann. Appl. Stat. 9(1), 247-274.
 """
 
 from dataclasses import dataclass
@@ -237,6 +235,7 @@ def fit_its(
     effect_shape: str = "level_slope",
     decay_halflife_days: float = 21.0,
     temporary_window_days: int = 14,
+    include_trend: bool = True,
 ) -> ItsResult:
     """Fit an Interrupted Time Series model with configurable effect shape."""
     df_its, event_terms, shape = _add_its_terms_shaped(
@@ -247,13 +246,10 @@ def fit_its(
         decay_halflife_days=decay_halflife_days,
         temporary_window_days=temporary_window_days,
     )
-    formula = _build_formula(
-        y_col,
-        ["t"] + event_terms,
-        controls,
-        fe_cols,
-        extra_terms,
-    )
+    core_terms = list(event_terms)
+    if include_trend:
+        core_terms = ["t"] + core_terms
+    formula = _build_formula(y_col, core_terms, controls, fe_cols, extra_terms)
 
     if cov_type == "HAC":
         model = smf.ols(formula, data=df_its).fit(
@@ -387,6 +383,7 @@ def compare_effect_shapes(
     temporary_window_grid: Sequence[int] = (7, 14, 21, 30),
     cov_type: Optional[str] = "HAC",
     maxlags: int = 7,
+    include_trend: bool = True,
 ) -> pd.DataFrame:
     """Compare single-event shapes using model fit metrics.
 
@@ -411,6 +408,7 @@ def compare_effect_shapes(
                     maxlags=maxlags,
                     effect_shape=shape,
                     decay_halflife_days=float(halflife),
+                    include_trend=include_trend,
                 )
                 df_pred = build_counterfactual_its(
                     df,
@@ -451,6 +449,7 @@ def compare_effect_shapes(
                     maxlags=maxlags,
                     effect_shape=shape,
                     temporary_window_days=int(window),
+                    include_trend=include_trend,
                 )
                 df_pred = build_counterfactual_its(
                     df,
@@ -489,6 +488,7 @@ def compare_effect_shapes(
                 cov_type=cov_type,
                 maxlags=maxlags,
                 effect_shape=shape,
+                include_trend=include_trend,
             )
             df_pred = build_counterfactual_its(
                 df,
@@ -1375,6 +1375,7 @@ def fit_multi_event(
     cov_type: str = "HAC",
     maxlags: int = 7,
     overlap_mode: str = "zero_terms",
+    include_trend: bool = True,
 ) -> MultiEventResult:
     """Fit ITS model with multiple events.
     
@@ -1399,6 +1400,8 @@ def fit_multi_event(
     overlap_mode : str
         Overlap strategy when exclude_window_days > 0:
         "zero_terms", "drop_rows", or "none".
+    include_trend : bool
+        Whether to include a global linear time trend (t) in the model.
     cov_type : str
         Covariance type for standard errors
     maxlags : int
@@ -1418,7 +1421,9 @@ def fit_multi_event(
     )
     
     # Build formula
-    core_terms = ["t"]
+    core_terms: List[str] = []
+    if include_trend:
+        core_terms.append("t")
     for safe_label in safe_labels:
         core_terms.append(f"post_{safe_label}")
         core_terms.append(f"t_post_{safe_label}")
@@ -1582,6 +1587,7 @@ def run_placebo_test(
     temporary_window_days: int = 14,
     cov_type: Optional[str] = "HAC",
     maxlags: int = 7,
+    include_trend: bool = True,
 ) -> PlaceboResult:
     """Run placebo test by fitting model at random pre-period dates.
     
@@ -1611,6 +1617,8 @@ def run_placebo_test(
         Covariance type for ITS during placebo re-fits.
     maxlags : int
         Max lags for HAC when cov_type="HAC".
+    include_trend : bool
+        Whether to include a global linear time trend (t) in the model.
     
     Returns
     -------
@@ -1632,6 +1640,7 @@ def run_placebo_test(
         temporary_window_days=temporary_window_days,
         cov_type=cov_type,
         maxlags=maxlags,
+        include_trend=include_trend,
     )
     true_effect = true_result.level_effect
     
@@ -1682,6 +1691,7 @@ def run_placebo_test(
                 temporary_window_days=temporary_window_days,
                 cov_type=cov_type,
                 maxlags=maxlags,
+                include_trend=include_trend,
             )
             placebo_effects.append(placebo_result.level_effect)
             placebo_date_strs.append(placebo_date_str)
@@ -1717,216 +1727,6 @@ def run_placebo_test(
 
 
 # =============================================================================
-# CausalImpact (BSTS) Wrapper
-# =============================================================================
-
-def _check_causalimpact_available() -> bool:
-    """Check if causalimpact package is available."""
-    try:
-        import causalimpact
-        return True
-    except ImportError:
-        return False
-
-
-@dataclass
-class BstsResult:
-    """Results from CausalImpact (BSTS) analysis."""
-    
-    model: Any
-    avg_effect: float
-    avg_effect_ci_low: float
-    avg_effect_ci_high: float
-    cum_effect: float
-    cum_effect_ci_low: float
-    cum_effect_ci_high: float
-    p_value: float
-
-
-def fit_causalimpact(
-    df: pd.DataFrame,
-    event_date: str,
-    date_col: str = "date",
-    y_col: str = "metric",
-    covariates: Optional[List[str]] = None,
-    pre_period: Optional[Tuple[str, str]] = None,
-    post_period: Optional[Tuple[str, str]] = None,
-    alpha: float = 0.05,
-) -> BstsResult:
-    """Fit CausalImpact (BSTS) model.
-    
-    This is a wrapper around the causalimpact Python package.
-    Requires installation: pip install causalimpact
-    
-    Parameters
-    ----------
-    df : DataFrame
-        Input data
-    event_date : str
-        Event date
-    date_col : str
-        Date column
-    y_col : str
-        Outcome column
-    covariates : list, optional
-        Covariate column names
-    pre_period : tuple, optional
-        (start, end) dates for pre-period. If None, uses all dates before event
-    post_period : tuple, optional
-        (start, end) dates for post-period. If None, uses all dates after event
-    alpha : float
-        Significance level for confidence intervals
-    
-    Returns
-    -------
-    BstsResult
-    """
-    if not _check_causalimpact_available():
-        raise ImportError(
-            "causalimpact package not installed. Install with: pip install causalimpact"
-        )
-    
-    from causalimpact import CausalImpact
-    
-    df_sorted = df.sort_values(date_col).copy()
-    df_sorted = df_sorted.set_index(date_col)
-    
-    event_ts = pd.Timestamp(event_date)
-    
-    # Default periods
-    if pre_period is None:
-        pre_start = df_sorted.index.min()
-        pre_end = event_ts - pd.Timedelta(days=1)
-        pre_period = [pre_start, pre_end]
-    else:
-        pre_period = list(pre_period)
-    
-    if post_period is None:
-        post_start = event_ts
-        post_end = df_sorted.index.max()
-        post_period = [post_start, post_end]
-    else:
-        post_period = list(post_period)
-    
-    # Build data matrix
-    if covariates:
-        data = df_sorted[[y_col] + covariates]
-    else:
-        data = df_sorted[[y_col]]
-    
-    # Fit model
-    ci = CausalImpact(data, pre_period, post_period, alpha=alpha)
-    
-    # Try different ways to extract results depending on package version
-    avg_effect = np.nan
-    avg_effect_lower = np.nan
-    avg_effect_upper = np.nan
-    cum_effect = np.nan
-    cum_effect_lower = np.nan
-    cum_effect_upper = np.nan
-    p_value = np.nan
-    
-    # Method 1: Try summary_data attribute (some versions)
-    if hasattr(ci, 'summary_data') and ci.summary_data is not None:
-        summary = ci.summary_data
-        try:
-            avg_effect = float(summary["average"]["abs_effect"])
-            avg_effect_lower = float(summary["average"]["abs_effect_lower"])
-            avg_effect_upper = float(summary["average"]["abs_effect_upper"])
-            cum_effect = float(summary["cumulative"]["abs_effect"])
-            cum_effect_lower = float(summary["cumulative"]["abs_effect_lower"])
-            cum_effect_upper = float(summary["cumulative"]["abs_effect_upper"])
-            if "p" in summary.get("average", {}):
-                p_value = float(summary["average"]["p"])
-        except (KeyError, TypeError):
-            pass
-    
-    # Method 2: Try inferences DataFrame
-    if np.isnan(avg_effect) and hasattr(ci, 'inferences') and ci.inferences is not None:
-        inferences = ci.inferences
-        post_mask = inferences.index >= post_period[0]
-        post_inferences = inferences[post_mask]
-        
-        if "point_effects" in post_inferences.columns:
-            avg_effect = float(post_inferences["point_effects"].mean())
-            cum_effect = float(post_inferences["point_effects"].sum())
-            if "point_effects_lower" in post_inferences.columns:
-                avg_effect_lower = float(post_inferences["point_effects_lower"].mean())
-                avg_effect_upper = float(post_inferences["point_effects_upper"].mean())
-                cum_effect_lower = float(post_inferences["point_effects_lower"].sum())
-                cum_effect_upper = float(post_inferences["point_effects_upper"].sum())
-    
-    # Method 3: Calculate from predictions if available
-    if np.isnan(avg_effect) and hasattr(ci, 'series') and ci.series is not None:
-        series = ci.series
-        post_mask = series.index >= post_period[0]
-        post_series = series[post_mask]
-        
-        if 'response' in post_series.columns and 'point_pred' in post_series.columns:
-            effects = post_series['response'] - post_series['point_pred']
-            avg_effect = float(effects.mean())
-            cum_effect = float(effects.sum())
-            
-            if 'point_pred_lower' in post_series.columns:
-                effects_lower = post_series['response'] - post_series['point_pred_upper']
-                effects_upper = post_series['response'] - post_series['point_pred_lower']
-                avg_effect_lower = float(effects_lower.mean())
-                avg_effect_upper = float(effects_upper.mean())
-                cum_effect_lower = float(effects_lower.sum())
-                cum_effect_upper = float(effects_upper.sum())
-    
-    # Method 4: Use run_analysis output
-    if np.isnan(avg_effect):
-        try:
-            # Some versions require calling methods to get results
-            if hasattr(ci, 'run'):
-                ci.run()
-            if hasattr(ci, 'inferences') and ci.inferences is not None:
-                inferences = ci.inferences
-                post_mask = inferences.index >= post_period[0]
-                post_inferences = inferences[post_mask]
-                
-                # Try different column names
-                for effect_col in ['point_effects', 'abs_effect', 'effect']:
-                    if effect_col in post_inferences.columns:
-                        avg_effect = float(post_inferences[effect_col].mean())
-                        cum_effect = float(post_inferences[effect_col].sum())
-                        break
-        except Exception:
-            pass
-    
-    # Fallback: calculate manually from observed vs predicted
-    if np.isnan(avg_effect):
-        post_data = data[data.index >= post_period[0]]
-        observed = post_data[y_col]
-        
-        # Get predictions from pre-period mean as simple baseline
-        pre_data = data[(data.index >= pre_period[0]) & (data.index <= pre_period[1])]
-        baseline = pre_data[y_col].mean()
-        
-        avg_effect = float(observed.mean() - baseline)
-        cum_effect = float((observed - baseline).sum())
-        
-        # Simple CI approximation
-        std = float(pre_data[y_col].std())
-        avg_effect_lower = avg_effect - 1.96 * std / np.sqrt(len(pre_data))
-        avg_effect_upper = avg_effect + 1.96 * std / np.sqrt(len(pre_data))
-        cum_effect_lower = cum_effect - 1.96 * std * np.sqrt(len(post_data))
-        cum_effect_upper = cum_effect + 1.96 * std * np.sqrt(len(post_data))
-    
-    return BstsResult(
-        model=ci,
-        avg_effect=avg_effect,
-        avg_effect_ci_low=avg_effect_lower,
-        avg_effect_ci_high=avg_effect_upper,
-        cum_effect=cum_effect,
-        cum_effect_ci_low=cum_effect_lower,
-        cum_effect_ci_high=cum_effect_upper,
-        p_value=p_value,
-    )
-
-
-# =============================================================================
 # EventImpactAnalyzer - Unified API
 # =============================================================================
 
@@ -1947,7 +1747,6 @@ class AnalysisResult:
     method: str
     events: List[EventInfo]
     its_result: Optional[Union[ItsResult, MultiEventResult]] = None
-    bsts_result: Optional[BstsResult] = None
     placebo_result: Optional[PlaceboResult] = None
     df_impact: Optional[pd.DataFrame] = None
     df_impact_truncated: Optional[pd.DataFrame] = None
@@ -2048,6 +1847,7 @@ class EventImpactAnalyzer:
         auto_temporary_window_grid: Sequence[int],
         cov_type: Optional[str],
         maxlags: int,
+        include_trend: bool,
     ) -> Tuple[str, float, int, Optional[pd.DataFrame], Optional[dict]]:
         shape_normalized = _normalize_effect_shape(effect_shape)
         if shape_normalized not in {"auto", "best"}:
@@ -2071,6 +1871,7 @@ class EventImpactAnalyzer:
             temporary_window_grid=auto_temporary_window_grid,
             cov_type=cov_type,
             maxlags=maxlags,
+            include_trend=include_trend,
         )
         if shape_cmp.empty:
             return (
@@ -2210,6 +2011,7 @@ class EventImpactAnalyzer:
         label: str = "evento",
         controls: Optional[List[str]] = None,
         fe_cols: Optional[List[str]] = None,
+        include_trend: bool = True,
         windows: Sequence[int] = (7, 30, 90),
         duration_alpha: float = 0.05,
         duration_consecutive_days: Optional[int] = None,
@@ -2219,8 +2021,6 @@ class EventImpactAnalyzer:
         truncate_consecutive_days: int = 7,
         run_placebo: bool = False,
         n_placebos: int = 50,
-        use_bsts: bool = False,
-        bsts_covariates: Optional[List[str]] = None,
         effect_shape: str = "auto",
         decay_halflife_days: float = 21.0,
         temporary_window_days: int = 14,
@@ -2242,6 +2042,8 @@ class EventImpactAnalyzer:
             Control variables for ITS
         fe_cols : list, optional
             Fixed effect columns
+        include_trend : bool
+            Whether to include a global linear time trend (t) in the model.
         effect_shape : str
             Single-event shape: "auto" (default), "level_slope", "abrupt_decay"
             (abrupt + decay to new level), or "temporary_change".
@@ -2280,11 +2082,6 @@ class EventImpactAnalyzer:
             Whether to run placebo test
         n_placebos : int
             Number of placebo tests
-        use_bsts : bool
-            Whether to also fit CausalImpact model
-        bsts_covariates : list, optional
-            Covariates for BSTS model
-        
         Returns
         -------
         AnalysisResult
@@ -2312,6 +2109,7 @@ class EventImpactAnalyzer:
             auto_temporary_window_grid=auto_temporary_window_grid,
             cov_type=cov_type,
             maxlags=maxlags,
+            include_trend=include_trend,
         )
         
         # Fit ITS
@@ -2327,6 +2125,7 @@ class EventImpactAnalyzer:
             effect_shape=selected_shape,
             decay_halflife_days=selected_decay_halflife,
             temporary_window_days=selected_temporary_window,
+            include_trend=include_trend,
         )
         
         # Build counterfactual
@@ -2388,27 +2187,13 @@ class EventImpactAnalyzer:
                 temporary_window_days=selected_temporary_window,
                 cov_type=cov_type,
                 maxlags=maxlags,
+                include_trend=include_trend,
             )
-        
-        # Optional: BSTS
-        bsts_result = None
-        if use_bsts:
-            try:
-                bsts_result = fit_causalimpact(
-                    self.df,
-                    event_date,
-                    self.date_col,
-                    self.y_col,
-                    bsts_covariates,
-                )
-            except ImportError as e:
-                warnings.warn(str(e))
         
         self._results = AnalysisResult(
             method="ITS",
             events=[event_info],
             its_result=its_result,
-            bsts_result=bsts_result,
             placebo_result=placebo_result,
             df_impact=df_impact,
             df_impact_truncated=self._df_impact_truncated,
@@ -2439,6 +2224,7 @@ class EventImpactAnalyzer:
         temporary_window_grid: Sequence[int] = (7, 14, 21, 30),
         cov_type: Optional[str] = "HAC",
         maxlags: int = 7,
+        include_trend: bool = True,
     ) -> pd.DataFrame:
         """Compare shape candidates and return ranked fit metrics."""
         return compare_effect_shapes(
@@ -2454,6 +2240,7 @@ class EventImpactAnalyzer:
             temporary_window_grid=temporary_window_grid,
             cov_type=cov_type,
             maxlags=maxlags,
+            include_trend=include_trend,
         )
 
     def plot_shape_tradeoffs(
@@ -2523,6 +2310,7 @@ class EventImpactAnalyzer:
         labels: Optional[List[str]] = None,
         controls: Optional[List[str]] = None,
         fe_cols: Optional[List[str]] = None,
+        include_trend: bool = True,
         exclude_window_days: int = 0,
         windows: Sequence[int] = (7, 30, 90),
         impact_source: str = "observed",
@@ -2544,6 +2332,8 @@ class EventImpactAnalyzer:
             Control variables
         fe_cols : list, optional
             Fixed effects
+        include_trend : bool
+            Whether to include a global linear time trend (t) in the model.
         exclude_window_days : int
             Days to exclude around events to reduce contamination
         overlap_mode : str
@@ -2586,6 +2376,7 @@ class EventImpactAnalyzer:
             fe_cols,
             exclude_window_days=exclude_window_days,
             overlap_mode=overlap_mode,
+            include_trend=include_trend,
         )
 
         # For models trained by dropping overlap rows, keep full terms at prediction time.

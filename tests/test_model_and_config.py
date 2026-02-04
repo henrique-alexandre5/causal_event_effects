@@ -137,3 +137,23 @@ def test_analyze_event_duration_defaults_to_truncation_window():
 
     assert result.duration is not None
     assert result.duration["consecutive_days"] == 5
+
+
+def test_fit_its_include_trend_false_drops_time_term():
+    df = _make_linear_data(
+        start_date="2023-01-01",
+        periods=140,
+        event_date="2023-03-01",
+        level_effect=-6.0,
+        slope_effect=-0.05,
+    )
+    result = fit_its(
+        df,
+        event_date="2023-03-01",
+        cov_type=None,
+        include_trend=False,
+    )
+    params = set(result.model.params.index)
+    assert "t" not in params
+    assert "post" in params
+    assert "t_post" in params
